@@ -165,7 +165,9 @@
                     parsingOptions.Passwords)
                 : NoOpEncryptionHandler.Instance;
 
-            pdfScanner.UpdateEncryptionHandler(encryptionHandler);
+            try
+            {
+                pdfScanner.UpdateEncryptionHandler(encryptionHandler);
 
             if (encryptionDictionary is not null)
             {
@@ -262,6 +264,12 @@
                 crossReferenceTable,
                 initialParse.Revisions,
                 trailer);
+            }
+            catch
+            {
+                encryptionHandler.Dispose();
+                throw;
+            }
         }
 
         private static (IndirectReference, DictionaryToken) ParseTrailer(

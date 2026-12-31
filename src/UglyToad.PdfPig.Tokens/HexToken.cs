@@ -9,36 +9,12 @@ namespace UglyToad.PdfPig.Tokens
     /// </summary>
     public sealed class HexToken : IDataToken<string>
     {
-        private static readonly Dictionary<char, byte> HexMap = new() {
-            {'0', 0x00 },
-            {'1', 0x01 },
-            {'2', 0x02 },
-            {'3', 0x03 },
-            {'4', 0x04 },
-            {'5', 0x05 },
-            {'6', 0x06 },
-            {'7', 0x07 },
-            {'8', 0x08 },
-            {'9', 0x09 },
-
-            {'A', 0x0A },
-            {'a', 0x0A },
-            {'B', 0x0B },
-            {'b', 0x0B },
-            {'C', 0x0C },
-            {'c', 0x0C },
-            {'D', 0x0D },
-            {'d', 0x0D },
-            {'E', 0x0E },
-            {'e', 0x0E },
-            {'F', 0x0F },
-            {'f', 0x0F }
-        };
+        private string? _data;
 
         /// <summary>
         /// The string contained in the hex data.
         /// </summary>
-        public string Data { get; }
+        public string Data => _data ??= DecodeBytes(_bytes);
 
         private readonly byte[] _bytes;
 
@@ -66,52 +42,89 @@ namespace UglyToad.PdfPig.Tokens
             // if the final character is missing, it is considered to be a 0, as per 7.3.4.3
             // adding 1 to the characters array length ensure the size of the byte array is correct
             // in all situations
-            var bytes = new byte[(characters.Length+1) / 2];
+            var bytes = new byte[(characters.Length + 1) / 2];
             int index = 0;
 
             for (var i = 0; i < characters.Length; i += 2)
             {
                 char high = characters[i];
-                char low;
-                if (i == characters.Length - 1)
-                {
-                    low = '0';
-                }
-                else
-                {
-                    low = characters[i + 1];
-                }
+                char low = i == characters.Length - 1 ? '0' : characters[i + 1];
 
-                var b = ConvertPair(high, low);
-                bytes[index++] = b;
+                bytes[index++] = ConvertPair(high, low);
+            }
+
+            _bytes = bytes;
+        }
+
+        internal HexToken(byte[] bytes)
+        {
+            _bytes = bytes ?? throw new ArgumentNullException(nameof(bytes));
+        }
+
+        private static string DecodeBytes(byte[] bytes)
+        {
+            if (bytes.Length == 0)
+            {
+                return string.Empty;
             }
 
             // PDF 2.0 added UTF-8, marked by a byte order mark, as a text string encoding, see ISO 32000-2, 7.9.2.2.
             if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
             {
-                Data = Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
+                return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
             }
-            // Handle UTF-16BE format strings.
-            else if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
-            {
-                Data = Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
-            }
-            else
-            {
-                var builder = new StringBuilder();
 
-                foreach (var b in bytes)
+            // Handle UTF-16BE format strings.
+            if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+            {
+                return Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
+            }
+
+#if NET6_0_OR_GREATER
+            var nonZeroCount = bytes.Length;
+            if (bytes.AsSpan().IndexOf((byte)0) >= 0)
+            {
+                nonZeroCount = 0;
+                for (var i = 0; i < bytes.Length; i++)
                 {
-                    if (b != '\0')
+                    if (bytes[i] != 0)
                     {
-                        builder.Append((char)b);
+                        nonZeroCount++;
                     }
                 }
 
-                Data = builder.ToString();
+                if (nonZeroCount == 0)
+                {
+                    return string.Empty;
+                }
             }
 
-            _bytes = bytes;
+            return string.Create(nonZeroCount, bytes, static (chars, src) =>
+            {
+                var pos = 0;
+                for (var i = 0; i < src.Length; i++)
+                {
+                    var b = src[i];
+                    if (b != 0)
+                    {
+                        chars[pos++] = (char)b;
+                    }
+                }
+            });
+#else
+            var chars = new char[bytes.Length];
+            var pos = 0;
+            for (var i = 0; i < bytes.Length; i++)
+            {
+                var b = bytes[i];
+                if (b != 0)
+                {
+                    chars[pos++] = (char)b;
+                }
+            }
+
+            return pos == 0 ? string.Empty : new string(chars, 0, pos);
+#endif
         }
 
         /// <summary>
@@ -122,10 +135,30 @@ namespace UglyToad.PdfPig.Tokens
         /// <returns>The byte.</returns>
         public static byte ConvertPair(char high, char low)
         {
-            var highByte = HexMap[high];
-            var lowByte = HexMap[low];
+            var highByte = GetNibble(high);
+            var lowByte = GetNibble(low);
 
             return (byte)(highByte << 4 | lowByte);
+        }
+
+        private static byte GetNibble(char c)
+        {
+            if (c >= '0' && c <= '9')
+            {
+                return (byte)(c - '0');
+            }
+
+            if (c >= 'A' && c <= 'F')
+            {
+                return (byte)(c - 'A' + 10);
+            }
+
+            if (c >= 'a' && c <= 'f')
+            {
+                return (byte)(c - 'a' + 10);
+            }
+
+            throw new KeyNotFoundException($"The given key '{c}' was not present in the dictionary.");
         }
 
         /// <summary>

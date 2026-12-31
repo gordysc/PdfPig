@@ -91,7 +91,16 @@
 
         public void UpdateEncryptionHandler(IEncryptionHandler newHandler)
         {
-            encryptionHandler = newHandler ?? throw new ArgumentNullException(nameof(newHandler));
+            if (newHandler is null)
+            {
+                throw new ArgumentNullException(nameof(newHandler));
+            }
+
+            if (!ReferenceEquals(encryptionHandler, newHandler))
+            {
+                encryptionHandler?.Dispose();
+                encryptionHandler = newHandler;
+            }
         }
 
         public bool MoveNext()
@@ -1130,6 +1139,7 @@
 
         public void Dispose()
         {
+            encryptionHandler?.Dispose();
             inputBytes?.Dispose();
             isDisposed = true;
         }
