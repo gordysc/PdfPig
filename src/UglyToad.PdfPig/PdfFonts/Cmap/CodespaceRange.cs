@@ -1,11 +1,12 @@
 ﻿namespace UglyToad.PdfPig.PdfFonts.Cmap
 {
     using System;
+    using System.Runtime.CompilerServices;
 
     /// <summary>
     ///  A codespace range is specified by a pair of codes of some particular length giving the lower and upper bounds of that range.
     /// </summary>
-    internal class CodespaceRange
+    internal sealed class CodespaceRange
     {
         /// <summary>
         /// The lower-bound of this range.
@@ -54,7 +55,7 @@
                 throw new ArgumentNullException(nameof(code));
             }
 
-            return IsFullMatch(code, code.Length);
+            return IsFullMatch((ReadOnlySpan<byte>)code);
         }
 
         /// <summary>
@@ -73,13 +74,31 @@
                 return false;
             }
 
-            var value = ((ReadOnlySpan<byte>)code).Slice(0, codeLength).ToInt();
-            if (value >= StartInt && value <= EndInt)
+            return IsFullMatch(((ReadOnlySpan<byte>)code).Slice(0, codeLength));
+        }
+
+        /// <summary>
+        /// Returns true if the given code bytes match this codespace range.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool IsFullMatch(ReadOnlySpan<byte> code)
+        {
+            if (code.Length != CodeLength)
             {
-                return true;
+                return false;
             }
 
-            return false;
+            var value = code.ToInt();
+            return value >= StartInt && value <= EndInt;
+        }
+
+        /// <summary>
+        /// Returns true if the given pre-decoded integer code and byte length match this codespace range.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool IsFullMatch(int codeValue, int codeLength)
+        {
+            return codeLength == CodeLength && codeValue >= StartInt && codeValue <= EndInt;
         }
 
         public override string ToString()

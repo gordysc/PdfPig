@@ -3,7 +3,6 @@
     using System;
     using System.Collections.Generic;
     using System.Diagnostics.CodeAnalysis;
-    using System.Linq;
     using Core;
 
     /// <summary>
@@ -12,6 +11,16 @@
     /// </summary>
     internal sealed class CMap
     {
+        private const int StackAllocThreshold = 16;
+        private const int BinarySearchThreshold = 4;
+
+        private readonly Dictionary<int, string>? baseFontCharacterMapDict;
+        private readonly CodespaceRange[] codespaceRanges;
+        private readonly CidRange[] cidRanges;
+        private readonly Dictionary<int, CidCharacterMapping> cidCharacterMappings;
+        private readonly int sortedCidRangePrefixLength;
+        private readonly int identityCidRangeEnd;
+
         public CharacterIdentifierSystemInfo Info { get; }
 
         /// <summary>
@@ -34,44 +43,55 @@
         /// <summary>
         /// Describes the set of valid input character codes.
         /// </summary>
-        public IReadOnlyList<CodespaceRange> CodespaceRanges { get; }
+        public IReadOnlyList<CodespaceRange> CodespaceRanges => codespaceRanges;
 
         /// <summary>
         /// Associates ranges of character codes with their corresponding CID values.
         /// </summary>
-        public IReadOnlyList<CidRange> CidRanges { get; }
+        public IReadOnlyList<CidRange> CidRanges => cidRanges;
 
         /// <summary>
         /// Overrides CID mappings for single character codes.
         /// </summary>
-        public IReadOnlyDictionary<int, CidCharacterMapping> CidCharacterMappings { get; }
+        public IReadOnlyDictionary<int, CidCharacterMapping> CidCharacterMappings => cidCharacterMappings;
 
         /// <summary>
         /// Controls whether the font associated with the CMap writes horizontally or vertically.
         /// </summary>
         public WritingMode WritingMode { get; }
 
-        public bool HasCidMappings => CidCharacterMappings.Count > 0 || CidRanges.Count > 0;
+        public bool HasCidMappings => cidCharacterMappings.Count > 0 || cidRanges.Length > 0;
 
-        public bool HasUnicodeMappings => BaseFontCharacterMap.Count > 0;
+        public bool HasUnicodeMappings => (baseFontCharacterMapDict?.Count ?? BaseFontCharacterMap.Count) > 0;
 
         /// <summary>
         /// Issue #202 seems to indicate empty codespace ranges are possible.
         /// </summary>
         private readonly bool hasEmptyCodespace;
+        private readonly bool isSingleFull2ByteCodespace;
         private readonly int minCodeLength = 4;
         private readonly int maxCodeLength;
 
         public CMap(CharacterIdentifierSystemInfo info, int type, int wMode, string name,
-            string? version, 
-            IReadOnlyDictionary<int, string> baseFontCharacterMap, 
-            IReadOnlyList<CodespaceRange> codespaceRanges, 
-            IReadOnlyList<CidRange> cidRanges, 
+            string? version,
+            IReadOnlyDictionary<int, string> baseFontCharacterMap,
+            IReadOnlyList<CodespaceRange> codespaceRanges,
+            IReadOnlyList<CidRange> cidRanges,
             IReadOnlyList<CidCharacterMapping> cidCharacterMappings)
         {
             if (cidCharacterMappings is null)
             {
                 throw new ArgumentNullException(nameof(cidCharacterMappings));
+            }
+
+            if (codespaceRanges is null)
+            {
+                throw new ArgumentNullException(nameof(codespaceRanges));
+            }
+
+            if (cidRanges is null)
+            {
+                throw new ArgumentNullException(nameof(cidRanges));
             }
 
             Info = info;
@@ -80,28 +100,115 @@
             Name = name;
             Version = version;
             BaseFontCharacterMap = baseFontCharacterMap ?? throw new ArgumentNullException(nameof(baseFontCharacterMap));
-            CodespaceRanges = codespaceRanges ?? throw new ArgumentNullException(nameof(codespaceRanges));
-            CidRanges = cidRanges ?? throw new ArgumentNullException(nameof(cidRanges));
+            baseFontCharacterMapDict = baseFontCharacterMap as Dictionary<int, string>;
+
+            this.codespaceRanges = CopyToArray(codespaceRanges);
+            this.cidRanges = CopyToArray(cidRanges);
 
             // Issue #202 possible empty codespace ranges?
-            if (CodespaceRanges.Count > 0)
+            if (this.codespaceRanges.Length > 0)
             {
-                maxCodeLength = CodespaceRanges.Max(x => x.CodeLength);
-                minCodeLength = CodespaceRanges.Min(x => x.CodeLength);
+                int min = this.codespaceRanges[0].CodeLength;
+                int max = min;
+                for (int i = 1; i < this.codespaceRanges.Length; i++)
+                {
+                    int len = this.codespaceRanges[i].CodeLength;
+                    if (len < min)
+                    {
+                        min = len;
+                    }
+                    else if (len > max)
+                    {
+                        max = len;
+                    }
+                }
+
+                minCodeLength = min;
+                maxCodeLength = max;
+                isSingleFull2ByteCodespace = this.codespaceRanges.Length == 1
+                    && min == 2
+                    && this.codespaceRanges[0].StartInt == 0
+                    && this.codespaceRanges[0].EndInt == 0xFFFF;
             }
             else
             {
                 hasEmptyCodespace = true;
             }
 
-            var characterMappings = new Dictionary<int, CidCharacterMapping>();
+            var characterMappings = new Dictionary<int, CidCharacterMapping>(cidCharacterMappings.Count);
 
-            foreach (var characterMapping in cidCharacterMappings)
+            for (int i = 0; i < cidCharacterMappings.Count; i++)
             {
+                var characterMapping = cidCharacterMappings[i];
                 characterMappings[characterMapping.SourceCharacterCode] = characterMapping;
             }
 
-            CidCharacterMappings = characterMappings;
+            this.cidCharacterMappings = characterMappings;
+
+            if (this.cidRanges.Length > 0)
+            {
+                int prefix = 1;
+                bool isIdentity = characterMappings.Count == 0
+                    && this.cidRanges[0].FirstCharacterCode == 0
+                    && this.cidRanges[0].Cid == 0;
+
+                for (int i = 1; i < this.cidRanges.Length; i++)
+                {
+                    ref readonly var prev = ref this.cidRanges[i - 1];
+                    ref readonly var curr = ref this.cidRanges[i];
+
+                    if (prefix == i && curr.FirstCharacterCode > prev.LastCharacterCode)
+                    {
+                        prefix = i + 1;
+                    }
+
+                    if (isIdentity)
+                    {
+                        if (prev.LastCharacterCode == int.MaxValue
+                            || curr.FirstCharacterCode != prev.LastCharacterCode + 1
+                            || curr.Cid != curr.FirstCharacterCode)
+                        {
+                            isIdentity = false;
+                        }
+                    }
+                }
+
+                sortedCidRangePrefixLength = prefix;
+                identityCidRangeEnd = isIdentity ? this.cidRanges[this.cidRanges.Length - 1].LastCharacterCode : -1;
+            }
+            else
+            {
+                sortedCidRangePrefixLength = 0;
+                identityCidRangeEnd = -1;
+            }
+        }
+
+        private static T[] CopyToArray<T>(IReadOnlyList<T> source)
+        {
+            int count = source.Count;
+            if (count == 0)
+            {
+                return Array.Empty<T>();
+            }
+
+            if (source is List<T> list)
+            {
+                return list.ToArray();
+            }
+
+            var copy = new T[count];
+            if (source is T[] array)
+            {
+                Array.Copy(array, copy, count);
+                return copy;
+            }
+
+            for (int i = 0; i < count; i++)
+            {
+                copy[i] = source[i];
+            }
+
+            return copy;
         }
 
         /// <summary>
@@ -112,9 +219,12 @@
         /// <returns><see langword="true"/> if this character map contains an entry for this code, <see langword="false"/> otherwise.</returns>
         public bool TryConvertToUnicode(int code, [NotNullWhen(true)] out string? result)
         {
-            var found = BaseFontCharacterMap.TryGetValue(code, out result);
+            if (baseFontCharacterMapDict is not null)
+            {
+                return baseFontCharacterMapDict.TryGetValue(code, out result);
+            }
 
-            return found;
+            return BaseFontCharacterMap.TryGetValue(code, out result);
         }
 
         /// <summary>
@@ -124,14 +234,47 @@
         /// <returns>The corresponding CID for the character code.</returns>
         public int ConvertToCid(int code)
         {
-            if (CidCharacterMappings.TryGetValue(code, out var mapping))
+            if (identityCidRangeEnd >= 0)
+            {
+                return (uint)code <= (uint)identityCidRangeEnd ? code : 0;
+            }
+
+            if (cidCharacterMappings.Count > 0 && cidCharacterMappings.TryGetValue(code, out var mapping))
             {
                 return mapping.DestinationCid;
             }
-            
-            foreach (CidRange range in CidRanges)
+
+            var ranges = cidRanges;
+            int startLinear = 0;
+
+            if (sortedCidRangePrefixLength >= BinarySearchThreshold)
             {
-                if (range.TryMap(code, out var cid))
+                int lo = 0;
+                int hi = sortedCidRangePrefixLength - 1;
+                while (lo <= hi)
+                {
+                    int mid = lo + ((hi - lo) >> 1);
+                    ref readonly var range = ref ranges[mid];
+                    if (code < range.FirstCharacterCode)
+                    {
+                        hi = mid - 1;
+                    }
+                    else if (code > range.LastCharacterCode)
+                    {
+                        lo = mid + 1;
+                    }
+                    else
+                    {
+                        return range.Cid + (code - range.FirstCharacterCode);
+                    }
+                }
+
+                startLinear = sortedCidRangePrefixLength;
+            }
+
+            for (int i = startLinear; i < ranges.Length; i++)
+            {
+                if (ranges[i].TryMap(code, out var cid))
                 {
                     return cid;
                 }
@@ -147,42 +290,91 @@
 
         public int ReadCode(IInputBytes bytes, bool useLenientParsing)
         {
-            var myPosition = bytes.CurrentOffset;
+            if (isSingleFull2ByteCodespace)
+            {
+                int b0 = bytes.CurrentByte;
+                int b1 = useLenientParsing
+                    ? (bytes.MoveNext() ? bytes.CurrentByte : 0)
+                    : (bytes.IsAtEnd() ? 0 : ReadByte(bytes, false));
+                return (b0 << 8) | b1;
+            }
 
             if (hasEmptyCodespace)
             {
-                var data = new byte[minCodeLength];
+                Span<byte> data = stackalloc byte[minCodeLength];
                 bytes.Read(data);
-                return ((ReadOnlySpan<byte>)data).Slice(0, minCodeLength).ToInt();
+                return ((ReadOnlySpan<byte>)data).ToInt();
             }
 
-            byte[] result = new byte[maxCodeLength];
+            var myPosition = bytes.CurrentOffset;
 
-            result[0] = bytes.CurrentByte;
+            Span<byte> result = maxCodeLength <= StackAllocThreshold
+                ? stackalloc byte[maxCodeLength]
+                : new byte[maxCodeLength];
 
-            for (int i = 1; i < minCodeLength; i++)
+            var ranges = codespaceRanges;
+
+            if (minCodeLength > 0)
             {
-                if (bytes.IsAtEnd())
+                byte b0 = bytes.CurrentByte;
+                result[0] = b0;
+                int code = b0;
+
+                for (int i = 1; i < minCodeLength; i++)
                 {
-                    break;
+                    if (bytes.IsAtEnd())
+                    {
+                        for (int j = i; j < minCodeLength; j++)
+                        {
+                            code <<= 8;
+                        }
+
+                        break;
+                    }
+
+                    byte b = ReadByte(bytes, useLenientParsing);
+                    result[i] = b;
+                    code = (code << 8) | b;
                 }
 
-                result[i] = ReadByte(bytes, useLenientParsing);
-            }
-
-            for (int i = minCodeLength - 1; i < maxCodeLength; i++)
-            {
-                int byteCount = i + 1;
-                foreach (CodespaceRange range in CodespaceRanges)
+                for (int i = minCodeLength - 1; i < maxCodeLength; i++)
                 {
-                    if (range.IsFullMatch(result, byteCount))
+                    int byteCount = i + 1;
+                    for (int r = 0; r < ranges.Length; r++)
                     {
-                        return ByteArrayToInt(result.AsSpan(0, byteCount));
+                        if (ranges[r].IsFullMatch(code, byteCount))
+                        {
+                            return code;
+                        }
+                    }
+
+                    if (byteCount < maxCodeLength)
+                    {
+                        byte b = ReadByte(bytes, useLenientParsing);
+                        result[byteCount] = b;
+                        code = (code << 8) | b;
                     }
                 }
-                if (byteCount < maxCodeLength)
+            }
+            else
+            {
+                result[0] = bytes.CurrentByte;
+                for (int i = -1; i < maxCodeLength; i++)
                 {
-                    result[byteCount] = ReadByte(bytes, useLenientParsing);
+                    int byteCount = i + 1;
+                    ReadOnlySpan<byte> slice = result.Slice(0, byteCount);
+                    for (int r = 0; r < ranges.Length; r++)
+                    {
+                        if (ranges[r].IsFullMatch(slice))
+                        {
+                            return slice.ToInt();
+                        }
+                    }
+
+                    if (byteCount < maxCodeLength)
+                    {
+                        result[byteCount] = ReadByte(bytes, useLenientParsing);
+                    }
                 }
             }
 
@@ -190,16 +382,17 @@
             if (useLenientParsing)
             {
                 bytes.Seek(myPosition);
+                int fallbackCode = 0;
                 for (var i = 0; i < minCodeLength; i++)
                 {
-                    result[i] = ReadByte(bytes, useLenientParsing);
+                    fallbackCode = (fallbackCode << 8) | ReadByte(bytes, useLenientParsing);
                 }
 
                 // https://github.com/apache/pdfbox/blob/f81c7c5a06126db68aa985a0e755cdbffed7d270/fontbox/src/main/java/org/apache/fontbox/cmap/CMap.java#L207
-                return ByteArrayToInt(result.AsSpan(0, minCodeLength));
+                return fallbackCode;
             }
 
-            throw new PdfDocumentFormatException($"CMap is invalid, min code length was {minCodeLength}, max was {maxCodeLength}. Bytes: {BitConverter.ToString(result)}.");
+            throw new PdfDocumentFormatException($"CMap is invalid, min code length was {minCodeLength}, max was {maxCodeLength}. Bytes: {BitConverter.ToString(result.ToArray())}.");
         }
 
         private static byte ReadByte(IInputBytes bytes, bool useLenientParsing)
@@ -216,17 +409,6 @@
             }
 
             return bytes.CurrentByte;
-        }
-
-        private static int ByteArrayToInt(ReadOnlySpan<byte> data)
-        {
-            int code = 0;
-            for (int i = 0; i < data.Length; ++i)
-            {
-                code <<= 8;
-                code |= (data[i] & 0xFF);
-            }
-            return code;
         }
     }
 }
