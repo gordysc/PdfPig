@@ -1,6 +1,8 @@
 namespace UglyToad.PdfPig.Fonts.SystemFonts;
 
 using System;
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -17,7 +19,7 @@ public sealed class SystemFontFinder : ISystemFontFinder
     private static readonly IReadOnlyDictionary<string, string[]> NameSubstitutes;
     private static readonly Lazy<IReadOnlyList<SystemFontRecord>> AvailableFonts;
 
-    private static readonly ConcurrentDictionary<string, TrueTypeFont> Cache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, TrueTypeFont?> Cache = new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly ConcurrentDictionary<Standard14Font, SubstituteFont> SubstituteFonts = new();
 
@@ -179,6 +181,10 @@ public sealed class SystemFontFinder : ISystemFontFinder
     // lock-free concurrent set.
     private readonly ConcurrentDictionary<string, byte> readFiles = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
 
+    // Set once both scan passes over AvailableFonts have completed; every readable font file has had
+    // its face names added to nameToFileNameMap before being marked in readFiles.
+    private volatile bool allFilesScanned;
+
     /// <summary>
     /// Create a new <see cref="SystemFontFinder"/>.
     /// </summary>
@@ -188,44 +194,47 @@ public sealed class SystemFontFinder : ISystemFontFinder
     /// <inheritdoc />
     public TrueTypeFont? GetTrueTypeFont(string name)
     {
+        if (string.IsNullOrEmpty(name))
+        {
+            return null;
+        }
+
+        if (Cache.TryGetValue(name, out var cached))
+        {
+            return cached;
+        }
+
         var result = GetTrueTypeFontNamed(name);
 
-        if (result is not null)
-        {
-            return result;
-        }
-
-        if (name.Contains('-'))
+        if (result is null && name.Contains('-'))
         {
             result = GetTrueTypeFontNamed(name.Replace("-", string.Empty));
-
-            if (result != null)
-            {
-                return result;
-            }
         }
 
-        if (name.Contains(','))
+        if (result is null && name.Contains(','))
         {
             result = GetTrueTypeFontNamed(name.Replace(',', '-'));
-
-            if (result != null)
-            {
-                return result;
-            }
         }
 
-        foreach (var substituteName in GetSubstituteNames(name))
+        if (result is null)
         {
-            result = GetTrueTypeFontNamed(substituteName);
-
-            if (result != null)
+            foreach (var substituteName in GetSubstituteNames(name))
             {
-                return result;
+                result = GetTrueTypeFontNamed(substituteName);
+
+                if (result is not null)
+                {
+                    break;
+                }
             }
         }
 
-        result = GetTrueTypeFontNamed(name + "-Regular");
+        if (result is null)
+        {
+            result = GetTrueTypeFontNamed(name + "-Regular");
+        }
+
+        Cache.TryAdd(name, result);
 
         return result;
     }
@@ -255,6 +264,11 @@ public sealed class SystemFontFinder : ISystemFontFinder
         if (TryGetMappedFont(name, out var mappedFont))
         {
             return mappedFont;
+        }
+
+        if (allFilesScanned)
+        {
+            return null;
         }
 
         // First pass: fonts whose filename starts with the same letter as the requested name –
@@ -295,6 +309,8 @@ public sealed class SystemFontFinder : ISystemFontFinder
                 return font;
             }
         }
+
+        allFilesScanned = true;
 
         // Another search may have read the font's file since the map was checked above, and the passes then skipped it:
         // the names of a file are mapped before it is marked as read.
@@ -353,49 +369,63 @@ public sealed class SystemFontFinder : ISystemFontFinder
     }
 
     /// <summary>
-    /// Map the name of every face of the font collection <paramref name="fileName"/>, reading only their name tables,
-    /// and parse the face called <paramref name="fontName"/> if there is one.
+    /// Map the name of every face of the font collection <paramref name="fileName"/>, reading only their headers and
+    /// name tables from the file stream, and load the full file only if one of its faces matches <paramref name="fontName"/>.
     /// </summary>
     private bool TryReadCollection(string fileName, string fontName, out TrueTypeFont? font)
     {
         font = null;
 
-        if (!TryReadCollectionOffsets(fileName, out var data, out var offsets))
+        try
         {
+            using var stream = new FileStream(fileName, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1);
+
+            if (!TryReadCollectionOffsetsFromStream(stream, out var offsets))
+            {
+                readFiles.TryAdd(fileName, 0);
+                return false;
+            }
+
+            // Map every face before marking the file as read, so a later search for another of its
+            // faces finds it through the map.
+            int match = -1;
+            for (int i = 0; i < offsets.Length; i++)
+            {
+                try
+                {
+                    if (!TryReadFontNameFromStream(stream, offsets[i], out var faceName) || string.IsNullOrEmpty(faceName))
+                    {
+                        continue;
+                    }
+
+                    nameToFileNameMap.TryAdd(faceName!, (fileName, i));
+                    if (match < 0 && string.Equals(faceName, fontName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        match = i;
+                    }
+                }
+                catch (Exception e)
+                {
+                    System.Diagnostics.Debug.WriteLine(e);
+                }
+            }
+
+            readFiles.TryAdd(fileName, 0);
+
+            if (match < 0)
+            {
+                return false;
+            }
+
+            var data = new TrueTypeDataBytes(ReadAllBytesFromStream(stream));
+            return TryParseCollectionFace(data, offsets[match], out font);
+        }
+        catch (Exception e)
+        {
+            System.Diagnostics.Debug.WriteLine(e);
             readFiles.TryAdd(fileName, 0);
             return false;
         }
-
-        // Map every face before parsing one: the file is then marked as read, so a later search for another of its
-        // faces finds it through the map.
-        int match = -1;
-        for (int i = 0; i < offsets.Count; i++)
-        {
-            try
-            {
-                data.Seek(offsets[i]);
-                var nameTable = TrueTypeFontParser.GetNameTable(data);
-                var faceName = nameTable?.GetPostscriptName() ?? nameTable?.FontName;
-                if (string.IsNullOrEmpty(faceName))
-                {
-                    continue;
-                }
-
-                nameToFileNameMap.TryAdd(faceName!, (fileName, i));
-                if (match < 0 && string.Equals(faceName, fontName, StringComparison.OrdinalIgnoreCase))
-                {
-                    match = i;
-                }
-            }
-            catch (Exception e)
-            {
-                System.Diagnostics.Debug.WriteLine(e);
-            }
-        }
-
-        readFiles.TryAdd(fileName, 0);
-
-        return match >= 0 && TryParseCollectionFace(data, offsets[match], out font);
     }
 
     /// <summary>
@@ -451,45 +481,49 @@ public sealed class SystemFontFinder : ISystemFontFinder
     {
         font = null;
 
-        byte[] bytes;
         try
         {
-            bytes = File.ReadAllBytes(fileName);
+            if (readNameFirst)
+            {
+                using var stream = new FileStream(fileName, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1);
+
+                if (!TryReadFontNameFromStream(stream, 0, out var fontNameFromFile))
+                {
+                    readFiles.TryAdd(fileName, 0);
+                    return false;
+                }
+
+                if (!string.IsNullOrEmpty(fontNameFromFile))
+                {
+                    nameToFileNameMap.TryAdd(fontNameFromFile!, (fileName, -1));
+                }
+
+                if (!string.Equals(fontNameFromFile, fontName, StringComparison.OrdinalIgnoreCase))
+                {
+                    readFiles.TryAdd(fileName, 0);
+                    return false;
+                }
+
+                var bytes = ReadAllBytesFromStream(stream);
+                return TryParseSingleFont(fileName, bytes, fontNameFromFile, out font);
+            }
+            else
+            {
+                var bytes = File.ReadAllBytes(fileName);
+                return TryParseSingleFont(fileName, bytes, null, out font);
+            }
         }
         catch (Exception e)
         {
             System.Diagnostics.Debug.WriteLine(e);
+            readFiles.TryAdd(fileName, 0);
             return false;
         }
+    }
 
+    private bool TryParseSingleFont(string fileName, byte[] bytes, string? psName, out TrueTypeFont? font)
+    {
         var data = new TrueTypeDataBytes(bytes);
-
-        string? psName = null;
-
-        if (readNameFirst)
-        {
-            var nameTable = TrueTypeFontParser.GetNameTable(data);
-
-            if (nameTable is null)
-            {
-                readFiles.TryAdd(fileName, 0);
-                return false;
-            }
-
-            psName = nameTable.GetPostscriptName();
-            string? fontNameFromFile = psName ?? nameTable.FontName;
-
-            nameToFileNameMap.TryAdd(fontNameFromFile, (fileName, -1));
-
-            if (!string.Equals(fontNameFromFile, fontName, StringComparison.OrdinalIgnoreCase))
-            {
-                readFiles.TryAdd(fileName, 0);
-                return false;
-            }
-
-            data.Seek(0);
-        }
-
         font = TrueTypeFontParser.Parse(data);
         readFiles.TryAdd(fileName, 0);
         if (IsCidKeyedCff(font))
@@ -499,10 +533,221 @@ public sealed class SystemFontFinder : ISystemFontFinder
         }
 
         psName ??= font.TableRegister.NameTable?.GetPostscriptName() ?? font.Name;
-
-        Cache.TryAdd(psName, font);
+        if (!string.IsNullOrEmpty(psName))
+        {
+            Cache.TryAdd(psName!, font);
+        }
 
         return true;
+    }
+
+    internal static bool TryReadCollectionOffsetsFromStream(Stream stream, out long[] offsets)
+    {
+        offsets = Array.Empty<long>();
+
+        var fileLength = stream.Length;
+        if (fileLength < 12)
+        {
+            return false;
+        }
+
+        var headerBuf = ArrayPool<byte>.Shared.Rent(12);
+        try
+        {
+            stream.Seek(0, SeekOrigin.Begin);
+            if (ReadFully(stream, headerBuf, 0, 12) < 12)
+            {
+                return false;
+            }
+
+            if (headerBuf[0] != (byte)'t' || headerBuf[1] != (byte)'t' || headerBuf[2] != (byte)'c' || headerBuf[3] != (byte)'f')
+            {
+                return false;
+            }
+
+            var count = BinaryPrimitives.ReadUInt32BigEndian(headerBuf.AsSpan(8, 4));
+            if (count > (ulong)(fileLength - 12) / 4)
+            {
+                return false;
+            }
+
+            if (count == 0)
+            {
+                return true;
+            }
+
+            int tableBytes = (int)(count * 4);
+            var offsetBuf = ArrayPool<byte>.Shared.Rent(tableBytes);
+            try
+            {
+                if (ReadFully(stream, offsetBuf, 0, tableBytes) < tableBytes)
+                {
+                    return false;
+                }
+
+                offsets = new long[count];
+                var span = offsetBuf.AsSpan(0, tableBytes);
+                for (int i = 0; i < offsets.Length; i++)
+                {
+                    offsets[i] = BinaryPrimitives.ReadUInt32BigEndian(span.Slice(i * 4, 4));
+                }
+
+                return true;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(offsetBuf);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(headerBuf);
+        }
+    }
+
+    internal static bool TryReadFontNameFromStream(Stream stream, long faceOffset, out string? fontName)
+    {
+        fontName = null;
+
+        var fileLength = stream.Length;
+        if (faceOffset < 0 || faceOffset + 12 > fileLength)
+        {
+            return false;
+        }
+
+        // Read the 12-byte offset table + up to 31 table directory entries (512 bytes) in a single read.
+        const int initialReadSize = 512;
+        int toRead = (int)Math.Min(initialReadSize, fileLength - faceOffset);
+        var headerBuf = ArrayPool<byte>.Shared.Rent(toRead);
+        uint nameOffset = 0;
+        uint nameLength = 0;
+        bool foundNameTable = false;
+
+        try
+        {
+            stream.Seek(faceOffset, SeekOrigin.Begin);
+            int bytesRead = ReadFully(stream, headerBuf, 0, toRead);
+            if (bytesRead < 12)
+            {
+                return false;
+            }
+
+            int numberOfTables = BinaryPrimitives.ReadUInt16BigEndian(headerBuf.AsSpan(4, 2));
+            long maxTablesInFile = (fileLength - faceOffset - 12) / 16;
+            if (numberOfTables > maxTablesInFile)
+            {
+                numberOfTables = (int)maxTablesInFile;
+            }
+
+            int directoryBytesNeeded = 12 + (numberOfTables * 16);
+            byte[] directoryBuf = headerBuf;
+            bool rentedLarger = false;
+
+            try
+            {
+                if (directoryBytesNeeded > bytesRead)
+                {
+                    directoryBuf = ArrayPool<byte>.Shared.Rent(directoryBytesNeeded);
+                    rentedLarger = true;
+                    Buffer.BlockCopy(headerBuf, 0, directoryBuf, 0, bytesRead);
+                    bytesRead += ReadFully(stream, directoryBuf, bytesRead, directoryBytesNeeded - bytesRead);
+                    numberOfTables = Math.Min(numberOfTables, (bytesRead - 12) / 16);
+                }
+
+                var dirSpan = directoryBuf.AsSpan(12, numberOfTables * 16);
+                for (int i = 0; i < numberOfTables; i++)
+                {
+                    var entry = dirSpan.Slice(i * 16, 16);
+                    if (entry[0] == (byte)'n' && entry[1] == (byte)'a' && entry[2] == (byte)'m' && entry[3] == (byte)'e')
+                    {
+                        uint length = BinaryPrimitives.ReadUInt32BigEndian(entry.Slice(12, 4));
+                        if (length > 0)
+                        {
+                            nameOffset = BinaryPrimitives.ReadUInt32BigEndian(entry.Slice(8, 4));
+                            nameLength = length;
+                            foundNameTable = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (rentedLarger)
+                {
+                    ArrayPool<byte>.Shared.Return(directoryBuf);
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(headerBuf);
+        }
+
+        if (!foundNameTable || nameOffset >= fileLength)
+        {
+            return false;
+        }
+
+        int nameBytesToRead = (int)Math.Min((long)nameLength, fileLength - nameOffset);
+        if (nameBytesToRead < 6)
+        {
+            return false;
+        }
+
+        var nameBuf = ArrayPool<byte>.Shared.Rent(nameBytesToRead);
+        try
+        {
+            stream.Seek(nameOffset, SeekOrigin.Begin);
+            int actualRead = ReadFully(stream, nameBuf, 0, nameBytesToRead);
+            if (actualRead < 6)
+            {
+                return false;
+            }
+
+            fontName = NameTableParser.ReadPostscriptOrFontName(nameBuf.AsSpan(0, actualRead));
+            return true;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(nameBuf);
+        }
+    }
+
+    private static byte[] ReadAllBytesFromStream(FileStream stream)
+    {
+        var length = stream.Length;
+        if (length > int.MaxValue)
+        {
+            throw new IOException("Font file exceeds maximum supported size.");
+        }
+
+        var bytes = new byte[(int)length];
+        stream.Seek(0, SeekOrigin.Begin);
+        int totalRead = ReadFully(stream, bytes, 0, bytes.Length);
+        if (totalRead != bytes.Length)
+        {
+            Array.Resize(ref bytes, totalRead);
+        }
+
+        return bytes;
+    }
+
+    private static int ReadFully(Stream stream, byte[] buffer, int offset, int count)
+    {
+        int totalRead = 0;
+        while (totalRead < count)
+        {
+            int read = stream.Read(buffer, offset + totalRead, count - totalRead);
+            if (read == 0)
+            {
+                break;
+            }
+
+            totalRead += read;
+        }
+
+        return totalRead;
     }
 
     /// <summary>

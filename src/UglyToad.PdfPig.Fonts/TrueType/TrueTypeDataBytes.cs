@@ -225,6 +225,30 @@
         }
 
         /// <summary>
+        /// Read a slice of the given length, avoiding a copy when backed by <see cref="MemoryInputBytes"/>.
+        /// </summary>
+        internal ReadOnlyMemory<byte> ReadMemory(int length)
+        {
+            if (length == 0)
+            {
+                return ReadOnlyMemory<byte>.Empty;
+            }
+
+            if (inputBytes is MemoryInputBytes memoryInput)
+            {
+                var start = memoryInput.CurrentOffset;
+                if (start >= 0 && start + length <= memoryInput.Length)
+                {
+                    var slice = memoryInput.Memory.Slice((int)start, length);
+                    memoryInput.Seek(start + length);
+                    return slice;
+                }
+            }
+
+            return ReadByteArray(length);
+        }
+
+        /// <summary>
         /// Read an array of <see langword="uint"/>s with the specified number of values.
         /// </summary>
         public uint[] ReadUnsignedIntArray(int length)
