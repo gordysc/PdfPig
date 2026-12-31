@@ -155,10 +155,13 @@ namespace UglyToad.PdfPig.PdfFonts.Cmap
         public void UseCMap(CMap other)
         {
             CodespaceRanges = Combine(CodespaceRanges, other.CodespaceRanges);
-            CidCharacterMappings = Combine(CidCharacterMappings, other.CidCharacterMappings.Values.ToList());
+            if (other.CidCharacterMappings.Count > 0)
+            {
+                CidCharacterMappings = Combine(CidCharacterMappings, other.CidCharacterMappings.Values.ToList());
+            }
             cidRanges.AddRange(other.CidRanges);
 
-            if (other.BaseFontCharacterMap is not null)
+            if (other.BaseFontCharacterMap is not null && other.BaseFontCharacterMap.Count > 0)
             {
                 foreach (var keyValuePair in other.BaseFontCharacterMap)
                 {

@@ -1,6 +1,7 @@
 ﻿namespace UglyToad.PdfPig.PdfFonts.Cmap
 {
     using System;
+    using System.Runtime.CompilerServices;
 
     /// <summary>
     /// Associates the beginning and end of a range of character codes with the starting CID for the range.
@@ -21,6 +22,21 @@
         /// The CID associated with the beginning character code.
         /// </summary>
         private readonly int cid;
+
+        /// <summary>
+        /// The beginning of the range of character codes.
+        /// </summary>
+        public int FirstCharacterCode => firstCharacterCode;
+
+        /// <summary>
+        /// The end of the range of character codes.
+        /// </summary>
+        public int LastCharacterCode => lastCharacterCode;
+
+        /// <summary>
+        /// The CID associated with the beginning character code.
+        /// </summary>
+        public int Cid => cid;
 
         /// <summary>
         /// Creates a new <see cref="CidRange"/> to associate a range of character codes to a range of CIDs.
@@ -44,6 +60,7 @@
         /// <summary>
         /// Determines if this <see cref="CidRange"/> contains a mapping for the character code.
         /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool Contains(int characterCode)
         {
             return firstCharacterCode <= characterCode && characterCode <= lastCharacterCode;
@@ -55,10 +72,9 @@
         /// <param name="characterCode">Character code</param>
         /// <param name="cidValue">The CID if found.</param>
         /// <returns><see langword="true"/> if the character code maps to a CID in this range or <see langword="false"/> if the character is out of range.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool TryMap(int characterCode, out int cidValue)
         {
-            cidValue = 0;
-
             if (Contains(characterCode))
             {
                 cidValue = cid + (characterCode - firstCharacterCode);
@@ -66,6 +82,7 @@
                 return true;
             }
 
+            cidValue = 0;
             return false;
         }
 

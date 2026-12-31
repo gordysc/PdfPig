@@ -4,7 +4,6 @@
     using System.Collections.Generic;
     using System.Diagnostics.CodeAnalysis;
     using System.IO;
-    using System.Linq;
     using Cmap;
     using Core;
     using Parts;
@@ -13,14 +12,54 @@
 
     internal sealed class CMapParser
     {
+        internal delegate bool ExternalCMapResolver(
+            string name,
+            StackDepthGuard stackDepthGuard,
+            HashSet<string>? activeExternalNames,
+            [NotNullWhen(true)] out CMap? result);
+
         private static readonly BaseFontRangeParser BaseFontRangeParser = new BaseFontRangeParser();
         private static readonly BaseFontCharacterParser BaseFontCharacterParser = new BaseFontCharacterParser();
         private static readonly CidRangeParser CidRangeParser = new CidRangeParser();
         private static readonly CidFontNameParser CidFontNameParser = new CidFontNameParser();
         private static readonly CodespaceRangeParser CodespaceRangeParser = new CodespaceRangeParser();
         private static readonly CidCharacterParser CidCharacterParser = new CidCharacterParser();
+        private static readonly Dictionary<string, string> ExternalCMapResources = BuildExternalCMapResources();
+
+        private static Dictionary<string, string> BuildExternalCMapResources()
+        {
+            const string marker = ".CMap.";
+            var resources = typeof(CMapParser).Assembly.GetManifestResourceNames();
+            var map = new Dictionary<string, string>(resources.Length, StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 0; i < resources.Length; i++)
+            {
+                var resource = resources[i];
+                var index = resource.LastIndexOf(marker, StringComparison.OrdinalIgnoreCase);
+                if (index >= 0)
+                {
+                    map[resource.Substring(index + marker.Length)] = resource;
+                }
+            }
+
+            return map;
+        }
+
+        internal static bool HasExternalResource(string name)
+        {
+            return !string.IsNullOrEmpty(name) && ExternalCMapResources.ContainsKey(name);
+        }
 
         public CMap Parse(IInputBytes inputBytes, StackDepthGuard stackDepthGuard)
+        {
+            return Parse(inputBytes, stackDepthGuard, externalResolver: null, activeExternalNames: null);
+        }
+
+        internal CMap Parse(
+            IInputBytes inputBytes,
+            StackDepthGuard stackDepthGuard,
+            ExternalCMapResolver? externalResolver,
+            HashSet<string>? activeExternalNames)
         {
             var scanner = new CoreTokenScanner(inputBytes,
                 stackDepthGuard,
@@ -44,9 +83,33 @@
                     {
                         case "usecmap":
                             {
-                                if (previousToken is NameToken name && TryParseExternal(name.Data, stackDepthGuard, out var external))
+                                if (previousToken is NameToken name)
                                 {
-                                    builder.UseCMap(external);
+                                    if (activeExternalNames is not null && activeExternalNames.Contains(name.Data))
+                                    {
+                                        throw new InvalidOperationException($"Cyclic external cmap reference detected: {name.Data}");
+                                    }
+
+                                    stackDepthGuard.Enter();
+                                    try
+                                    {
+                                        var resolved = externalResolver is not null
+                                            ? externalResolver(name.Data, stackDepthGuard, activeExternalNames, out var external)
+                                            : CMapCache.TryGet(name.Data, stackDepthGuard, activeExternalNames, out external);
+
+                                        if (resolved && external is not null)
+                                        {
+                                            builder.UseCMap(external);
+                                        }
+                                        else
+                                        {
+                                            throw new InvalidOperationException("Unexpected token preceding external cmap call: " + previousToken);
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        stackDepthGuard.Exit();
+                                    }
                                 }
                                 else
                                 {
@@ -129,14 +192,18 @@
 
         public bool TryParseExternal(string name, StackDepthGuard stackDepthGuard, [NotNullWhen(true)] out CMap? result)
         {
+            return TryParseExternal(name, stackDepthGuard, activeExternalNames: null, out result);
+        }
+
+        internal bool TryParseExternal(
+            string name,
+            StackDepthGuard stackDepthGuard,
+            HashSet<string>? activeExternalNames,
+            [NotNullWhen(true)] out CMap? result)
+        {
             result = null;
 
-            var resources = typeof(CMapParser).Assembly.GetManifestResourceNames();
-
-            var resource = resources.FirstOrDefault(x =>
-                x.EndsWith("CMap." + name, StringComparison.OrdinalIgnoreCase));
-
-            if (resource is null)
+            if (string.IsNullOrEmpty(name) || !ExternalCMapResources.TryGetValue(name, out var resource))
             {
                 return false;
             }
@@ -149,14 +216,14 @@
                     return false;
                 }
 
-                using (var memoryStream = new MemoryStream())
+                using (var memoryStream = stream.CanSeek ? new MemoryStream((int)stream.Length) : new MemoryStream())
                 {
                     stream.CopyTo(memoryStream);
                     bytes = memoryStream.AsMemory();
                 }
             }
 
-            result = Parse(new MemoryInputBytes(bytes), stackDepthGuard);
+            result = Parse(new MemoryInputBytes(bytes), stackDepthGuard, externalResolver: null, activeExternalNames: activeExternalNames);
 
             return true;
         }

@@ -19,9 +19,10 @@
     /// identify and store CMap instances.</remarks>
     internal sealed class CMapLocalCache
     {
-        private static ReadOnlySpan<byte> cmapNameTag => @"/CMapName "u8;
+        private static ReadOnlySpan<byte> CMapNameTag => "/CMapName"u8;
         private readonly object cacheLock = new object();
 
+        private readonly Dictionary<StreamToken, CMap> _streamCache = new();
         private readonly Dictionary<string, Dictionary<Guid, CMap>> _cache = new();
         private readonly ILookupFilterProvider _filterProvider;
         private readonly IPdfTokenScanner _scanner;
@@ -61,11 +62,24 @@
                 return false;
             }
 
+            lock (cacheLock)
+            {
+                if (_streamCache.TryGetValue(token, out result))
+                {
+                    return true;
+                }
+            }
+
             var decodedUnicodeCMap = token.Decode(_filterProvider, _scanner);
             
             if (!TryGetNameFast(decodedUnicodeCMap.Span, out string? cmapName))
             {
                 result = CMapCache.Parse(new MemoryInputBytes(decodedUnicodeCMap), _stackDepthGuard);
+                lock (cacheLock)
+                {
+                    _streamCache[token] = result;
+                }
+
                 return true;
             }
 
@@ -73,45 +87,105 @@
 
             lock (cacheLock)
             {
-                if (!_cache.TryGetValue(cmapName!, out var cMaps))
+                if (!_cache.TryGetValue(cmapName, out var cMaps))
                 {
                     cMaps = new Dictionary<Guid, CMap>();
-                    _cache[cmapName!] = cMaps;
+                    _cache[cmapName] = cMaps;
                 }
 
                 if (cMaps.TryGetValue(guid, out result))
                 {
+                    _streamCache[token] = result;
                     return true;
                 }
 
                 result = CMapCache.Parse(new MemoryInputBytes(decodedUnicodeCMap), _stackDepthGuard);
                 cMaps[guid] = result;
+                _streamCache[token] = result;
             }
 
             return true;
         }
 
-        private static bool TryGetNameFast(ReadOnlySpan<byte> bytes, out string? name)
+        internal static bool TryGetNameFast(ReadOnlySpan<byte> bytes, [NotNullWhen(true)] out string? name)
         {
             name = null;
-            int nameIndex = bytes.IndexOf(cmapNameTag);
+            int searchOffset = 0;
 
-            if (nameIndex <= -1)
+            while (searchOffset < bytes.Length)
             {
-                return false;
+                int relativeIndex = bytes.Slice(searchOffset).IndexOf(CMapNameTag);
+                if (relativeIndex < 0)
+                {
+                    return false;
+                }
+
+                int afterTag = searchOffset + relativeIndex + CMapNameTag.Length;
+                if (afterTag >= bytes.Length)
+                {
+                    return false;
+                }
+
+                byte nextByte = bytes[afterTag];
+                if (nextByte != (byte)'/' && !IsPdfWhitespace(nextByte))
+                {
+                    searchOffset = afterTag;
+                    continue;
+                }
+
+                int pos = afterTag;
+                while (pos < bytes.Length && IsPdfWhitespace(bytes[pos]))
+                {
+                    pos++;
+                }
+
+                if (pos >= bytes.Length || bytes[pos] != (byte)'/')
+                {
+                    searchOffset = pos;
+                    continue;
+                }
+
+                pos++; // Skip leading '/'
+                int nameStart = pos;
+                while (pos < bytes.Length && !IsPdfWhitespace(bytes[pos]) && !IsPdfDelimiter(bytes[pos]))
+                {
+                    pos++;
+                }
+
+                if (pos == nameStart)
+                {
+                    return false;
+                }
+
+                name = Encoding.UTF8.GetString(bytes.Slice(nameStart, pos - nameStart));
+                return true;
             }
 
-            nameIndex += cmapNameTag.Length;
+            return false;
+        }
 
-            int nameEndIndex = bytes.Slice(nameIndex).IndexOf("def"u8);
+        private static bool IsPdfWhitespace(byte b)
+        {
+            return b == (byte)' '
+                || b == (byte)'\n'
+                || b == (byte)'\r'
+                || b == (byte)'\t'
+                || b == (byte)'\f'
+                || b == 0;
+        }
 
-            if (nameEndIndex <= -1)
-            {
-                return false;
-            }
-
-            name = Encoding.UTF8.GetString(bytes.Slice(nameIndex, nameEndIndex - 1));
-            return true;
+        private static bool IsPdfDelimiter(byte b)
+        {
+            return b == (byte)'/'
+                || b == (byte)'('
+                || b == (byte)')'
+                || b == (byte)'<'
+                || b == (byte)'>'
+                || b == (byte)'['
+                || b == (byte)']'
+                || b == (byte)'{'
+                || b == (byte)'}'
+                || b == (byte)'%';
         }
     }
 }

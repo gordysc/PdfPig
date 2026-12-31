@@ -15,11 +15,16 @@
     /// </summary>
     internal sealed class Type0Font : IFont, IVerticalWritingSupported
     {
+        private static readonly string[] AsciiStrings = CreateAsciiStrings();
+
         private readonly CMap? ucs2CMap;
         // ReSharper disable once NotAccessedField.Local
         private readonly bool isChineseJapaneseOrKorean;
         private readonly Dictionary<int, CharacterBoundingBox> boundingBoxCache
             = new Dictionary<int, CharacterBoundingBox>();
+        private readonly Dictionary<int, string?>? unicodeCache;
+        private Dictionary<int, PdfVector>? positionVectorCache;
+        private Dictionary<int, PdfVector>? displacementVectorCache;
 
         private readonly bool useLenientParsing;
         private readonly double ascent;
@@ -58,9 +63,25 @@
             Details = cidFont.Details?.WithName(Name.Data)
                       ?? FontDetails.GetDefault(Name.Data);
 
+            if ((!ToUnicode.CanMapToUnicode && ucs2CMap != null) || ToUnicode.IsUsingIdentityAsUnicodeMap)
+            {
+                unicodeCache = new Dictionary<int, string?>();
+            }
+
             useLenientParsing = parsingOptions.UseLenientParsing;
             ascent = ComputeAscent();
             descent = ComputeDescent();
+        }
+
+        private static string[] CreateAsciiStrings()
+        {
+            var result = new string[128];
+            for (int i = 0; i < result.Length; i++)
+            {
+                result[i] = ((char)i).ToString();
+            }
+
+            return result;
         }
 
         private double ComputeDescent()
@@ -98,46 +119,70 @@
 
         public bool TryGetUnicode(int characterCode, [NotNullWhen(true)] out string? value)
         {
-            value = null;
-
-            var HaveCMap = ToUnicode.CanMapToUnicode;
-            if (HaveCMap == false)
+            if (ToUnicode.CanMapToUnicode)
             {
-                if (ucs2CMap != null)
+                // According to PdfBox certain providers incorrectly using Identity CMaps as ToUnicode.
+                if (ToUnicode.IsUsingIdentityAsUnicodeMap)
                 {
-                    // Have both ucs2Map and CMap convert to unicode by
-                    // characterCode  ----by CMAP---> CID ---ucs2Map---> Unicode
-                    var CID = CMap.ConvertToCid(characterCode);
-                    if (CID == 0)
+                    if ((uint)characterCode < (uint)AsciiStrings.Length)
                     {
-                        Debug.WriteLine($"Warning: No mapping from characterCode (0x{characterCode:X} to CID by ucs2Map.");
-                        return false; // No mapping from characterCode to CID.
+                        value = AsciiStrings[characterCode];
+                        return true;
                     }
-                    // CID ---ucs2Map---> Unicode
-                    if (ucs2CMap.TryConvertToUnicode(CID, out value))
+
+                    if (unicodeCache!.TryGetValue(characterCode, out value))
                     {
-                        return value != null;
+                        return value is not null;
                     }
-                
-                    // 2022-12-24 @fnatzke left as fall-back. Possible?
-                
-                    // characterCode ---ucs2Map---> Unicode (?) @fnatzke possible?
-                    if (ucs2CMap.TryConvertToUnicode(characterCode, out value))
-                    {
-                        return value != null;
-                    }
+
+                    value = new string((char)characterCode, 1);
+                    unicodeCache[characterCode] = value;
+                    return true;
                 }
+
+                return ToUnicode.TryGet(characterCode, out value);
             }
 
-            // According to PdfBox certain providers incorrectly using Identity CMaps as ToUnicode.
-            if (ToUnicode.IsUsingIdentityAsUnicodeMap)
+            if (ucs2CMap is null)
             {
-                value = new string((char)characterCode, 1);
-
-                return true;
+                value = null;
+                return false;
             }
 
-            return ToUnicode.TryGet(characterCode, out value);
+            if (unicodeCache!.TryGetValue(characterCode, out value))
+            {
+                return value is not null;
+            }
+
+            // Have both ucs2Map and CMap convert to unicode by
+            // characterCode  ----by CMAP---> CID ---ucs2Map---> Unicode
+            var cid = CMap.ConvertToCid(characterCode);
+            if (cid == 0)
+            {
+                Debug.WriteLine($"Warning: No mapping from characterCode (0x{characterCode:X} to CID by ucs2Map.");
+                unicodeCache[characterCode] = null;
+                value = null;
+                return false; // No mapping from characterCode to CID.
+            }
+
+            // CID ---ucs2Map---> Unicode
+            if (ucs2CMap.TryConvertToUnicode(cid, out value))
+            {
+                unicodeCache[characterCode] = value;
+                return value is not null;
+            }
+
+            // 2022-12-24 @fnatzke left as fall-back. Possible?
+            // characterCode ---ucs2Map---> Unicode (?) @fnatzke possible?
+            if (ucs2CMap.TryConvertToUnicode(characterCode, out value))
+            {
+                unicodeCache[characterCode] = value;
+                return value is not null;
+            }
+
+            unicodeCache[characterCode] = null;
+            value = null;
+            return false;
         }
 
         public CharacterBoundingBox GetBoundingBox(int characterCode)
@@ -182,16 +227,34 @@
 
         public PdfVector GetPositionVector(int characterCode)
         {
-            var characterIdentifier = CMap.ConvertToCid(characterCode);
+            if (positionVectorCache != null && positionVectorCache.TryGetValue(characterCode, out var cached))
+            {
+                return cached;
+            }
 
-            return CidFont.GetPositionVector(characterIdentifier).Scale(-1 / 1000.0);
+            var characterIdentifier = CMap.ConvertToCid(characterCode);
+            var result = CidFont.GetPositionVector(characterIdentifier).Scale(-1 / 1000.0);
+
+            positionVectorCache ??= new Dictionary<int, PdfVector>();
+            positionVectorCache[characterCode] = result;
+
+            return result;
         }
 
         public PdfVector GetDisplacementVector(int characterCode)
         {
-            var characterIdentifier = CMap.ConvertToCid(characterCode);
+            if (displacementVectorCache != null && displacementVectorCache.TryGetValue(characterCode, out var cached))
+            {
+                return cached;
+            }
 
-            return CidFont.GetDisplacementVector(characterIdentifier).Scale(1 / 1000.0);
+            var characterIdentifier = CMap.ConvertToCid(characterCode);
+            var result = CidFont.GetDisplacementVector(characterIdentifier).Scale(1 / 1000.0);
+
+            displacementVectorCache ??= new Dictionary<int, PdfVector>();
+            displacementVectorCache[characterCode] = result;
+
+            return result;
         }
 
         /// <inheritdoc/>
