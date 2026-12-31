@@ -65,6 +65,11 @@
         public ReadOnlySpan<byte> Span => memory.Span;
 
         /// <summary>
+        /// The whole input as read-only memory.
+        /// </summary>
+        public ReadOnlyMemory<byte> Memory => memory;
+
+        /// <summary>
         /// The index of <see cref="CurrentByte"/> in <see cref="Span"/>, -1 before the first read.
         /// </summary>
         public int Position => currentOffset;

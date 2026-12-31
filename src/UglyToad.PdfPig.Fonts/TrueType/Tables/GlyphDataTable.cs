@@ -1,6 +1,7 @@
 ﻿namespace UglyToad.PdfPig.Fonts.TrueType.Tables
 {
     using System;
+    using System.Buffers.Binary;
     using System.Collections.Generic;
     using Core;
     using Glyphs;
@@ -20,7 +21,7 @@
 
         private readonly IReadOnlyList<uint> glyphOffsets;
         private readonly PdfRectangle maxGlyphBounds;
-        private TrueTypeDataBytes tableBytes;
+        private readonly ReadOnlyMemory<byte> tableBytes;
 
         /// <inheritdoc />
         public string Tag => TrueTypeHeaderTable.Glyf;
@@ -31,23 +32,16 @@
         private readonly Lazy<IReadOnlyList<IGlyphDescription>> glyphs;
         public IReadOnlyList<IGlyphDescription> Glyphs => glyphs.Value;
 
+        internal bool AreGlyphsLoaded => glyphs.IsValueCreated;
+
         public GlyphDataTable(TrueTypeHeaderTable directoryTable, IReadOnlyList<uint> glyphOffsets,
             PdfRectangle maxGlyphBounds,
-            TrueTypeDataBytes tableBytes)
+            ReadOnlyMemory<byte> tableBytes)
         {
-            this.glyphOffsets = glyphOffsets;
+            this.glyphOffsets = glyphOffsets ?? throw new ArgumentNullException(nameof(glyphOffsets));
             this.maxGlyphBounds = maxGlyphBounds;
             this.tableBytes = tableBytes;
             DirectoryTable = directoryTable;
-            if (tableBytes == null)
-            {
-                throw new ArgumentNullException(nameof(tableBytes));
-            }
-
-            if (glyphOffsets == null)
-            {
-                throw new ArgumentNullException(nameof(glyphOffsets));
-            }
 
             if (tableBytes.Length != directoryTable.Length)
             {
@@ -75,7 +69,56 @@
                 return true;
             }
 
-            bounds = Glyphs[glyphIndex].Bounds;
+            var span = tableBytes.Span;
+            if (offset >= (uint)span.Length)
+            {
+                bounds = maxGlyphBounds;
+                return true;
+            }
+
+            int start = (int)offset;
+            short contourCount;
+            short minX;
+            short minY;
+            short maxX;
+            short maxY;
+
+            // The glyf header stores [int16 numberOfContours, int16 xMin, int16 yMin, int16 xMax, int16 yMax]
+            // directly at the glyph offset, so bounds can be read in O(1) without parsing glyph outlines.
+            if (span.Length - start >= 10)
+            {
+                var header = span.Slice(start, 10);
+                contourCount = BinaryPrimitives.ReadInt16BigEndian(header);
+                if (contourCount == 0)
+                {
+                    bounds = new PdfRectangle(0, 0, 0, 0);
+                    return true;
+                }
+
+                minX = BinaryPrimitives.ReadInt16BigEndian(header.Slice(2));
+                minY = BinaryPrimitives.ReadInt16BigEndian(header.Slice(4));
+                maxX = BinaryPrimitives.ReadInt16BigEndian(header.Slice(6));
+                maxY = BinaryPrimitives.ReadInt16BigEndian(header.Slice(8));
+            }
+            else
+            {
+                // Truncated tail: match TrueTypeDataBytes.ReadSignedShort() zero-padding on EOF.
+                Span<byte> header = stackalloc byte[10];
+                span.Slice(start).CopyTo(header);
+                contourCount = BinaryPrimitives.ReadInt16BigEndian(header);
+                if (contourCount == 0)
+                {
+                    bounds = new PdfRectangle(0, 0, 0, 0);
+                    return true;
+                }
+
+                minX = BinaryPrimitives.ReadInt16BigEndian(header.Slice(2));
+                minY = BinaryPrimitives.ReadInt16BigEndian(header.Slice(4));
+                maxX = BinaryPrimitives.ReadInt16BigEndian(header.Slice(6));
+                maxY = BinaryPrimitives.ReadInt16BigEndian(header.Slice(8));
+            }
+
+            bounds = new PdfRectangle(minX, minY, maxX, maxY);
 
             return true;
         }
@@ -84,7 +127,7 @@
         {
             subpaths = null;
 
-            if (glyphIndex < 0 || glyphIndex > Glyphs.Count - 1)
+            if (glyphIndex < 0 || glyphIndex >= glyphOffsets.Count - 1)
             {
                 return false;
             }
@@ -96,21 +139,16 @@
         {
             data.Seek(table.Offset);
 
-            var bytes = data.ReadByteArray((int)table.Length);
+            var bytes = data.ReadMemory((int)table.Length);
 
             return new GlyphDataTable(table, tableRegister.IndexToLocationTable.GlyphOffsets,
                 tableRegister.HeaderTable.Bounds,
-                new TrueTypeDataBytes(bytes));
+                bytes);
         }
 
         private IReadOnlyList<IGlyphDescription> ReadGlyphs()
         {
-            if (tableBytes == null)
-            {
-                throw new InvalidOperationException("Bytes cache was discarded before lazy value evaluated.");
-            }
-
-            var data = tableBytes;
+            var data = new TrueTypeDataBytes(new MemoryInputBytes(tableBytes));
 
             var offsets = glyphOffsets;
 
@@ -206,8 +244,6 @@
                     pointBudget -= PointCost(result[index]);
                 }
             }
-
-            tableBytes = null;
 
             return result;
 
