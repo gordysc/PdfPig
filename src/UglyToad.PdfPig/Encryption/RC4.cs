@@ -6,41 +6,69 @@
     {
         public static byte[] Encrypt(ReadOnlySpan<byte> key, ReadOnlySpan<byte> data)
         {
-            // Key-scheduling algorithm
+            if (data.IsEmpty)
+            {
+                return [];
+            }
+
             Span<byte> s = stackalloc byte[256];
+            InitializeState(key, s);
+            return EncryptWithState(s, data);
+        }
+
+        public static void InitializeState(ReadOnlySpan<byte> key, Span<byte> state)
+        {
+            // Key-scheduling algorithm
             for (var i = 0; i < 256; i++)
             {
-                s[i] = (byte)i;
+                state[i] = (byte)i;
             }
 
             var j = 0;
+            var keyIndex = 0;
+            var keyLength = key.Length;
             for (var i = 0; i < 256; i++)
             {
-                j = (j + s[i] + key[i % key.Length]) % 256;
+                var si = state[i];
+                j = (j + si + key[keyIndex]) & 0xFF;
 
-                var temp = s[i];
-                s[i] = s[j];
-                s[j] = temp;
+                state[i] = state[j];
+                state[j] = si;
+
+                if (++keyIndex == keyLength)
+                {
+                    keyIndex = 0;
+                }
             }
+        }
+
+        public static byte[] EncryptWithState(ReadOnlySpan<byte> initialState, ReadOnlySpan<byte> data)
+        {
+            if (data.IsEmpty)
+            {
+                return [];
+            }
+
+            Span<byte> s = stackalloc byte[256];
+            initialState.CopyTo(s);
 
             var result = new byte[data.Length];
 
             // Pseudo-random generation algorithm
+            var j = 0;
+            var i = 0;
+            for (var step = 0; step < data.Length; step++)
             {
-                j = 0;
-                var i = 0;
-                for (var step = 0; step < data.Length; step++)
-                {
-                    i = (i + 1) % 256;
-                    j = (j + s[i]) % 256;
+                i = (i + 1) & 0xFF;
+                var si = s[i];
+                j = (j + si) & 0xFF;
+                var sj = s[j];
 
-                    var temp = s[i];
-                    s[i] = s[j];
-                    s[j] = temp;
+                s[i] = sj;
+                s[j] = si;
 
-                    var k = s[(s[i] + s[j]) % 256];
-                    result[step] = (byte)(data[step] ^ k);
-                }
+                var k = s[(si + sj) & 0xFF];
+                result[step] = (byte)(data[step] ^ k);
             }
 
             return result;

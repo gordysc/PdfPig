@@ -15,5 +15,9 @@
         {
             return token;
         }
+
+        public void Dispose()
+        {
+        }
     }
 }
